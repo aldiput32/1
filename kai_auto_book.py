@@ -562,61 +562,71 @@ class TravelokaClient:
             "user_agent": USER_AGENT, "vendor": "Google Inc.",
         }).encode()).decode()
 
-        payload = {
-            "fields": [], "data": {
-                "auth": auth, "invoiceId": str(invoice_id),
-                "callbackUrl": callback_url, "amount": int(amount),
-                "scope": scope, "token": None, "requestSaveCredential": False,
-                "useRefundBalance": False, "pointsUsedPerBucket": None,
-                "additionalContext": {"widgetContext": widget_ctx},
-                "cardExpMonth": None, "cardExpYear": None, "cardIssuer": None,
-                "cardSecurity": None, "cardType": None, "cvv": None,
-                "name": None, "phone": None, "address": None,
-                "selectedInstallment": None, "additionalNotes": None,
-                "toAttachPaymentFacility": [], "totalEarnedPoint": None,
-                "deviceData": None,
-            }, "clientInterface": "desktop",
-        }
-        try:
-            resp = self.session.post(
-                BASE_API_URL + "/payment/submitpayment", json=payload,
-                headers={"x-domain": "payment", "Cache-Control": "no-cache"}, timeout=30)
-            print(f"  [PAY] HTTP status: {resp.status_code}")
-            if resp.status_code == 200:
-                data = resp.json()
-                if "data" in data:
-                    d = data["data"]
-                    if isinstance(d, dict):
-                        status = d.get("status", "")
-                        pay_status = d.get("paymentRequestStatus", "")
-                        failure = d.get("failureReason", "")
-                        if status == "FAILED":
-                            print(f"  [PAY] GAGAL: {failure or 'Session belum login'}")
-                            return None
-                        if status == "SUCCESS" or pay_status in ("OPEN", "PENDING", "PROCESSING"):
-                            d["_payment_ok"] = True
-                            return d
-                    return data
-            elif resp.status_code == 202:
-                print("  [PAY] Still getting 202 (WAF token might be invalid)")
-                # Retry with fresh token
-                print("  [PAY] Retrying with fresh WAF token...")
-                if self._ensure_waf_token():
-                    resp2 = self.session.post(
-                        BASE_API_URL + "/payment/submitpayment", json=payload,
-                        headers={"x-domain": "payment"}, timeout=30)
-                    if resp2.status_code == 200:
-                        data = resp2.json()
-                        if "data" in data:
-                            d = data["data"]
-                            if isinstance(d, dict):
+        # Try multiple amounts: exact, without fee, with fee
+        amounts_to_try = [int(amount)]
+        # Also try without booking fee (in case Traveloka doesn't include it)
+        if BOOKING_FEE > 0:
+            amounts_to_try.append(int(amount) - BOOKING_FEE)
+            amounts_to_try.append(int(amount) + BOOKING_FEE)
+
+        for try_amount in amounts_to_try:
+            payload = {
+                "fields": [], "data": {
+                    "auth": auth, "invoiceId": str(invoice_id),
+                    "callbackUrl": callback_url, "amount": try_amount,
+                    "scope": scope, "token": None, "requestSaveCredential": False,
+                    "useRefundBalance": False, "pointsUsedPerBucket": None,
+                    "additionalContext": {"widgetContext": widget_ctx},
+                    "cardExpMonth": None, "cardExpYear": None, "cardIssuer": None,
+                    "cardSecurity": None, "cardType": None, "cvv": None,
+                    "name": None, "phone": None, "address": None,
+                    "selectedInstallment": None, "additionalNotes": None,
+                    "toAttachPaymentFacility": [], "totalEarnedPoint": None,
+                    "deviceData": None,
+                }, "clientInterface": "desktop",
+            }
+            try:
+                resp = self.session.post(
+                    BASE_API_URL + "/payment/submitpayment", json=payload,
+                    headers={"x-domain": "payment", "Cache-Control": "no-cache"}, timeout=30)
+                print(f"  [PAY] HTTP {resp.status_code} (amount={try_amount:,})")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if "data" in data:
+                        d = data["data"]
+                        if isinstance(d, dict):
+                            status = d.get("status", "")
+                            pay_status = d.get("paymentRequestStatus", "")
+                            failure = d.get("failureReason", "")
+                            if status == "FAILED" and "AMOUNT" in (failure or "").upper():
+                                print(f"  [PAY] Amount {try_amount:,} mismatch, trying next...")
+                                continue
+                            if status == "FAILED":
+                                print(f"  [PAY] GAGAL: {failure or status}")
+                                return None
+                            if status == "SUCCESS" or pay_status in ("OPEN", "PENDING", "PROCESSING"):
                                 d["_payment_ok"] = True
-                            return d
+                                return d
+                        return data
+                elif resp.status_code == 202:
+                    print("  [PAY] HTTP 202 - retrying with fresh WAF token...")
+                    if self._ensure_waf_token():
+                        resp2 = self.session.post(
+                            BASE_API_URL + "/payment/submitpayment", json=payload,
+                            headers={"x-domain": "payment"}, timeout=30)
+                        if resp2.status_code == 200:
+                            data = resp2.json()
+                            if "data" in data:
+                                d = data["data"]
+                                if isinstance(d, dict):
+                                    d["_payment_ok"] = True
+                                return d
+                    return None
+            except Exception as e:
+                print(f"[ERROR] Payment: {e}")
                 return None
-            return None
-        except Exception as e:
-            print(f"[ERROR] Payment: {e}")
-            return None
+
+        return None
 
 
 
@@ -771,9 +781,48 @@ def run_booking(origin_input, dest_input, data_file):
         print("[ERROR] Gagal mendapatkan invoice.")
         return 1
 
-    total_amount = (selected["price"] + BOOKING_FEE) * num_pax
+    # Get exact amount from booking response (avoid AMOUNT_NOT_MATCH)
+    total_amount = None
+    # Try multiple paths where Traveloka returns the exact payment amount
+    payment_info = booking.get("paymentInfo", {})
+    if isinstance(payment_info, dict):
+        total_amount = payment_info.get("totalAmount", None)
+        if not total_amount:
+            total_amount = payment_info.get("amount", None)
+    if not total_amount:
+        price_detail = booking.get("priceDetail", {})
+        if isinstance(price_detail, dict):
+            total_amount = price_detail.get("totalPrice", None)
+            if not total_amount:
+                tp = price_detail.get("totalPriceValue", {})
+                if isinstance(tp, dict):
+                    total_amount = tp.get("amount", None)
+    if not total_amount:
+        selected_price = booking.get("selectedPrice", {})
+        if isinstance(selected_price, dict):
+            sp = selected_price.get("selectedPrice", selected_price)
+            if isinstance(sp, dict):
+                total_amount = sp.get("amount", None)
+    if not total_amount:
+        # Last resort: search deep in booking response
+        for key in ("totalPayment", "totalAmount", "payableAmount", "grandTotal"):
+            if key in booking:
+                val = booking[key]
+                if isinstance(val, dict):
+                    total_amount = val.get("amount", None)
+                else:
+                    total_amount = val
+                if total_amount:
+                    break
+    if not total_amount:
+        # Fallback to manual calculation
+        total_amount = (selected["price"] + BOOKING_FEE) * num_pax
+        print(f"[WARN] Using calculated amount (may not match exact)")
+
+    total_amount = int(total_amount)
     print(f"[OK] Booking berhasil! Invoice: {invoice_id}")
     print(f"  Total: Rp {total_amount:,}")
+    print(f"  [DEBUG] Booking response keys: {list(booking.keys())}")
 
     # Step 5: Payment with AWS WAF bypass
     print("\n[5/5] Pembayaran (AWS WAF Solver)...")
